@@ -1,0 +1,193 @@
+1. Algoritma Pencatatan Pemasukan (Create Fund)
+Tujuan: Mendaftarkan sumber dana baru dan mencatat mutasi kredit awal ke buku besar secara idempoten.
+
+Mulai proses pencatatan pemasukan.
+
+Terima data masukan: idempotency_key (opsional), nama_dana, jenis_sumber, tanggal_terima, nominal_awal, izinkan_minus (default FALSE), catatan, dan actor_id.
+
+Jika idempotency_key diisi dan sudah terdaftar pada tabel funds, hentikan proses dan kembalikan data sumber dana yang sudah ada.
+
+Validasi bahwa nominal_awal lebih besar dari nol. Jika tidak valid, batalkan proses dan kembalikan pesan kesalahan.
+
+Mulai transaksi basis data (atomic transaction).
+
+Simpan catatan baru pada tabel funds dengan initial_amount = nominal_awal, current_balance = nominal_awal, allow_overdraft = izinkan_minus, status = 'active', dan created_by = actor_id.
+
+Catat mutasi masuk pada tabel fund_ledgers dengan idempotency_key = "fund_credit:" + idempotency_key (jika ada), entry_type = 'credit', amount = nominal_awal, balance_before = 0, balance_after = nominal_awal, ref_table = 'funds', ref_id = id_fund_baru, dan actor_id.
+
+Selesaikan transaksi basis data (commit).
+
+Kembalikan data sumber dana yang berhasil disimpan.
+
+2. Algoritma Pencatatan Pengeluaran & Pemotongan Saldo (Post Expense)
+Tujuan: Menyimpan nota belanja beserta rincian barang, mengalokasikan pembayaran ke satu atau lebih sumber dana, dan mengurangi saldo secara aman.
+
+Mulai proses pencatatan pengeluaran.
+
+Terima data masukan: kode_nota, idempotency_key (opsional), tanggal_transaksi, nama_toko, daftar items (nama_barang, jumlah, satuan, harga_satuan), daftar allocations (id_dana, nominal_dialokasikan), bukti_nota, catatan, revision_of_expense_id (opsional), dan actor_id.
+
+Jika idempotency_key diisi dan sudah terdaftar pada tabel expenses, hentikan proses dan kembalikan data transaksi yang sudah ada.
+
+Periksa keunikan kode_nota pada tabel expenses. Jika sudah terdaftar, batalkan proses.
+
+Pastikan daftar items dan daftar allocations tidak kosong.
+
+Inisialisasi total_belanja = 0 dan untuk setiap barang di items:
+
+Validasi jumlah > 0 dan harga_satuan >= 0.
+
+Hitung subtotal = ROUND(jumlah * harga_satuan) (pembulatan ke rupiah penuh terdekat).
+
+Tambahkan subtotal ke total_belanja.
+
+Inisialisasi total_alokasi = 0 dan untuk setiap alokasi di allocations:
+
+Validasi nominal_dialokasikan > 0.
+
+Tambahkan nominal_dialokasikan ke total_alokasi.
+
+Bandingkan total_alokasi dengan total_belanja. Jika tidak sama persis, batalkan proses dan informasikan selisihnya.
+
+Mulai transaksi basis data.
+
+Urutkan daftar allocations berdasarkan id_dana secara menaik untuk mencegah deadlock.
+
+Kunci seluruh baris funds yang terlibat (SELECT ... FOR UPDATE). Jika ada sumber dana yang tidak ditemukan atau berstatus 'closed', batalkan transaksi (rollback).
+
+Simpan header belanja pada tabel expenses dengan code = kode_nota, idempotency_key, total_amount = total_belanja, status = 'posted', revision_of_expense_id, dan created_by = actor_id.
+
+Simpan seluruh rincian barang pada tabel expense_items dengan expense_id = id_expense_baru dan subtotal hasil pembulatan langkah 6.
+
+Untuk setiap alokasi yang sudah divalidasi:
+
+Ambil saldo_sebelum = fund.current_balance.
+
+Hitung saldo_sesudah = saldo_sebelum - nominal_dialokasikan.
+
+Jika saldo_sesudah < 0 dan fund.allow_overdraft = FALSE, batalkan transaksi (rollback) dan kembalikan pesan saldo tidak mencukupi.
+
+Simpan catatan alokasi pada tabel expense_fund_allocations.
+
+Perbarui fund.current_balance = saldo_sesudah.
+
+Terapkan aturan status funds: jika saldo_sesudah = 0 ubah menjadi 'depleted'; jika saldo_sesudah < 0 (dengan allow_overdraft = TRUE) pertahankan status 'active'.
+
+Catat mutasi keluar pada tabel fund_ledgers dengan entry_type = 'debit', amount = nominal_dialokasikan, balance_before = saldo_sebelum, balance_after = saldo_sesudah, ref_table = 'expenses', ref_id = id_expense_baru, actor_id, dan idempotency_key unik per alokasi (bila tersedia).
+
+Selesaikan transaksi basis data (commit).
+
+Kembalikan ringkasan transaksi beserta sisa saldo terbaru tiap sumber dana.
+
+3. Algoritma Pembatalan / Void Pengeluaran (Void Expense)
+Tujuan: Membatalkan transaksi belanja yang sudah terposting tanpa menghapus jejak audit, sekaligus mengembalikan saldo sumber dana.
+
+Mulai proses pembatalan pengeluaran.
+
+Terima id_expense, alasan_void (wajib diisi), idempotency_key (opsional), dan actor_id.
+
+Mulai transaksi basis data.
+
+Kunci baris belanja pada tabel expenses (SELECT ... FOR UPDATE). Jika tidak ditemukan, batalkan transaksi.
+
+Periksa expenses.status. Jika sudah 'voided', batalkan proses karena transaksi telah dibatalkan sebelumnya.
+
+Ambil seluruh alokasi pada tabel expense_fund_allocations untuk id_expense tersebut dan urutkan berdasarkan fund_id secara menaik.
+
+Kunci seluruh baris funds terkait (SELECT ... FOR UPDATE).
+
+Untuk setiap alokasi:
+
+Ambil saldo_sebelum = fund.current_balance.
+
+Hitung saldo_sesudah = saldo_sebelum + amount_used.
+
+Perbarui fund.current_balance = saldo_sesudah.
+
+Terapkan aturan status funds: jika sebelumnya 'depleted' dan saldo_sesudah > 0, ubah menjadi 'active'; jika saldo_sesudah = 0, set 'depleted'.
+
+Catat mutasi pemulihan pada tabel fund_ledgers dengan entry_type = 'reversal', amount = amount_used, balance_before = saldo_sebelum, balance_after = saldo_sesudah, ref_table = 'expenses', ref_id = id_expense, actor_id, dan notes = alasan_void.
+
+Perbarui tabel expenses: set status = 'voided', void_reason = alasan_void, voided_at = waktu_sekarang, dan voided_by = actor_id.
+
+Selesaikan transaksi basis data (commit).
+
+Kembalikan status pembatalan dan saldo sumber dana yang telah dipulihkan.
+
+4. Algoritma Koreksi / Edit Pengeluaran (Edit Expense)
+Tujuan: Menjaga konsistensi saldo, keunikan kode nota, dan riwayat audit saat ada perubahan barang, harga, atau sumber dana pada nota yang sudah terposting.
+
+Mulai proses pengubahan pengeluaran.
+
+Terima id_expense_lama, data belanja baru (dengan kode nota revisi unik, misal KODE-REV1), daftar items baru, daftar allocations baru, alasan_koreksi, dan actor_id.
+
+Pastikan kode_nota_baru berbeda dari kode_nota lama yang bersifat UNIQUE.
+
+Mulai satu transaksi basis data (outer atomic transaction).
+
+Jalankan logika Pembatalan / Void Pengeluaran untuk id_expense_lama menggunakan alasan_void = alasan_koreksi.
+
+Jalankan logika Pencatatan Pengeluaran & Pemotongan Saldo untuk data baru dengan revision_of_expense_id = id_expense_lama.
+
+Perbarui baris expenses lama dengan replaced_by_expense_id = id_expense_baru.
+
+Jika salah satu langkah gagal, batalkan seluruh perubahan (rollback) agar tidak terjadi pemotongan ganda atau saldo hilang.
+
+Selesaikan transaksi basis data (commit).
+
+Kembalikan data transaksi pengganti beserta saldo terbaru.
+
+5. Algoritma Penyesuaian Saldo / Rekonsiliasi (Balance Adjustment)
+Tujuan: Menyamakan saldo sistem dengan kondisi fisik/kas aktual apabila ditemukan selisih yang sah.
+
+Mulai proses penyesuaian saldo.
+
+Terima id_dana, saldo_aktual, alasan_penyesuaian (wajib diisi), idempotency_key (opsional), dan actor_id.
+
+Jika idempotency_key diisi dan sudah tercatat di fund_ledgers, hentikan proses dan kembalikan hasil sebelumnya.
+
+Mulai transaksi basis data.
+
+Kunci baris sumber dana pada tabel funds (SELECT ... FOR UPDATE). Jika tidak ditemukan, batalkan transaksi.
+
+Ambil saldo_sebelum = fund.current_balance.
+
+Hitung selisih = saldo_aktual - saldo_sebelum.
+
+Jika selisih = 0, batalkan proses karena tidak ada perubahan saldo.
+
+Jika saldo_aktual < 0 dan fund.allow_overdraft = FALSE, batalkan transaksi dan kembalikan pesan penolakan.
+
+Perbarui fund.current_balance = saldo_aktual.
+
+Terapkan aturan status funds: jika saldo_aktual = 0 set 'depleted'; jika saldo_aktual > 0 atau (saldo_aktual < 0 dengan allow_overdraft = TRUE) set 'active' (kecuali status saat ini 'closed', pertahankan 'closed').
+
+Catat mutasi pada tabel fund_ledgers dengan entry_type = 'adjustment', amount = ABS(selisih), balance_before = saldo_sebelum, balance_after = saldo_aktual, ref_table = 'funds', ref_id = id_dana, actor_id, dan notes = alasan_penyesuaian.
+
+Selesaikan transaksi basis data (commit).
+
+Kembalikan hasil rekonsiliasi.
+
+6. Algoritma Pelacakan Penggunaan Dana & Barang (Traceability Query)
+Tujuan: Menampilkan ke mana saja uang dari satu sumber dana habis dan riwayat pembelian barang tertentu.
+
+Pelacakan per Sumber Dana:
+
+Terima id_dana.
+
+Ambil profil dan current_balance dari funds.
+
+Ambil daftar mutasi dari fund_ledgers berurutan dari yang terbaru (created_at DESC, id DESC).
+
+Gabungkan mutasi bertipe 'debit' dan 'reversal' (yang memiliki ref_table = 'expenses') dengan expenses dan expense_items terkait agar terlihat daftar barang yang dibeli serta status notanya (posted atau voided).
+
+Hitung total terpakai (debit), total dikembalikan (reversal), total penyesuaian (adjustment), dan sisa saldo (current_balance).
+
+Pelacakan per Nama Barang:
+
+Terima kata kunci nama_barang dan rentang tanggal (opsional).
+
+Saring expense_items yang item_name_snapshot cocok dan memiliki expenses.status = 'posted'.
+
+Hitung total kuantitas (SUM(qty)), frekuensi transaksi, rata-rata harga satuan, dan total pengeluaran (SUM(subtotal)).
+
+Gabungkan dengan expense_fund_allocations dan funds untuk menampilkan sumber dana mana saja yang membiayai pembelian barang tersebut.

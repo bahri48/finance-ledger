@@ -1,0 +1,16 @@
+src/
+├── main.rs                 # router, pool DB, config
+├── error.rs                # AppError -> HTTP status (400, 404, 409, 422)
+├── domain/
+│   ├── money.rs            # wrapper nominal (i64) & pembulatan item
+│   ├── fund.rs             # FundStatus, overdraft rule
+│   └── expense.rs          # ExpenseStatus, ItemInput, AllocationInput
+├── repository/
+│   ├── fund_repo.rs        # lock_funds_for_update, update_balance
+│   ├── expense_repo.rs     # insert header/items/allocations, void, link revision
+│   └── ledger_repo.rs      # insert credit/debit/reversal/adjustment
+├── service/
+│   ├── fund_service.rs     # Create Fund, Balance Adjustment
+│   ├── expense_service.rs  # Post, Void, Edit (atomic outer tx)
+│   └── report_service.rs   # traceability per fund & per item
+└── handlers/               # tipis: parse DTO -> panggil service -> map response
